@@ -59,8 +59,13 @@ def process_solve_graph_worker(params):
         # 正相位采样 (Condition Sample)
         state_v_chunk = bm_shared.condition_sample(sampler, s_visible_chunk).detach()
         # 输入条件采样
+        # When num_output is zero, every visible unit is an input unit; Python's
+        # `:-0` slice is empty, so preserve the complete input state.
+        input_visible_chunk = (
+            s_visible_chunk[:, :-num_output] if num_output else s_visible_chunk
+        )
         state_vi_chunk = bm_shared.condition_sample(
-            sampler, s_visible_chunk[:, :-num_output]
+            sampler, input_visible_chunk
         ).detach()
 
     return state_v_chunk, state_vi_chunk
@@ -235,8 +240,9 @@ class Trainer:
                 # 保持原逻辑：将输出部分置零后计算 objective
                 v_ncl = combined_v.clone()
                 vi_ncl = combined_vi.clone()
-                v_ncl[:, -self.num_output :] = 0.0
-                vi_ncl[:, -self.num_output :] = 0.0
+                if self.num_output:
+                    v_ncl[:, -self.num_output :] = 0.0
+                    vi_ncl[:, -self.num_output :] = 0.0
                 ncl = self.bm_net.objective(v_ncl, vi_ncl)
 
                 # 组合目标函数

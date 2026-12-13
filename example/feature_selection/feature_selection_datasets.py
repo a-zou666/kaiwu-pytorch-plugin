@@ -18,24 +18,27 @@ class FeatureSelectionDataset:
     feature_dim: int
 
 
-def build_linear_regression_dataset() -> FeatureSelectionDataset:
+def build_linear_regression_dataset(seed: int = 0) -> FeatureSelectionDataset:
     """Build a synthetic linear-regression feature-selection dataset."""
     sample_count = 1024
     feature_dim = 100
     signal_count = 5
 
-    rng = np.random.default_rng()
+    rng = np.random.default_rng(seed)
     signal_indices = rng.choice(feature_dim, size=signal_count, replace=False)
     signal_weights = rng.uniform(5.0, 10.0, size=signal_count)
     signal_weights *= rng.choice([-1.0, 1.0], size=signal_count)
 
-    inputs = torch.randn(sample_count, feature_dim)
+    torch_rng = torch.Generator().manual_seed(seed)
+    inputs = torch.randn(sample_count, feature_dim, generator=torch_rng)
     true_weight = torch.zeros(feature_dim, 1)
     true_weight[torch.tensor(signal_indices, dtype=torch.long)] = torch.tensor(
         signal_weights,
         dtype=true_weight.dtype,
     ).view(-1, 1)
-    targets = inputs @ true_weight + 0.001 * torch.randn(sample_count, 1)
+    targets = inputs @ true_weight + 0.001 * torch.randn(
+        sample_count, 1, generator=torch_rng
+    )
     loader = DataLoader(TensorDataset(inputs, targets), batch_size=128, shuffle=False)
     return FeatureSelectionDataset(
         loader=loader,
@@ -46,14 +49,15 @@ def build_linear_regression_dataset() -> FeatureSelectionDataset:
     )
 
 
-def build_cnn_dataset() -> FeatureSelectionDataset:
+def build_cnn_dataset(seed: int = 0) -> FeatureSelectionDataset:
     """Build a synthetic image-like classification dataset."""
     sample_count = 20
     image_size = 8
     feature_dim = image_size * image_size
     signal_features = [10, 45]
 
-    inputs = torch.randn(sample_count, feature_dim)
+    torch_rng = torch.Generator().manual_seed(seed)
+    inputs = torch.randn(sample_count, feature_dim, generator=torch_rng)
     score = inputs[:, signal_features[0]] - inputs[:, signal_features[1]]
     targets = (score > 0).long()
     loader = DataLoader(TensorDataset(inputs, targets), batch_size=10, shuffle=False)
@@ -66,14 +70,17 @@ def build_cnn_dataset() -> FeatureSelectionDataset:
     )
 
 
-def build_sequence_dataset() -> FeatureSelectionDataset:
+def build_sequence_dataset(seed: int = 0) -> FeatureSelectionDataset:
     """Build a synthetic sequence classification dataset."""
     sample_count = 20
     sequence_length = 6
     feature_dim = 8
     signal_features = [1, 6]
 
-    inputs = torch.randn(sample_count, sequence_length, feature_dim)
+    torch_rng = torch.Generator().manual_seed(seed)
+    inputs = torch.randn(
+        sample_count, sequence_length, feature_dim, generator=torch_rng
+    )
     score = (
         inputs[:, :, signal_features[0]].mean(dim=1)
         - inputs[:, :, signal_features[1]].mean(dim=1)

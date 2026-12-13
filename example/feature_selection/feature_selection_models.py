@@ -19,7 +19,7 @@ class TinyCNN(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """Return class logits for flattened image inputs."""
-        images = inputs.view(-1, 1, self.image_size, self.image_size)
+        images = inputs.reshape(-1, 1, self.image_size, self.image_size)
         return self.net(images)
 
 

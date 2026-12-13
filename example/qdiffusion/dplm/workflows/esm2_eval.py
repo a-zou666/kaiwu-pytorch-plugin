@@ -437,6 +437,9 @@ def generate_candidate_fastas(
         output_fasta_path=baseline_path,
         label="baseline",
     )
+    # The baseline model is no longer needed. Release its GPU weights before
+    # constructing the second pair of large backbones for guided generation.
+    del baseline_generator
 
     # Guided mode: same proposal backbone family, but energy-side weights are
     # restored from the trained compact checkpoint.
@@ -461,6 +464,7 @@ def generate_candidate_fastas(
         output_fasta_path=guided_path,
         label="guided",
     )
+    del guided_generator
 
     return baseline_path, guided_path
 
