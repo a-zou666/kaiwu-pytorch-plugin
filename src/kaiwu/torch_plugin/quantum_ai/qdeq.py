@@ -99,8 +99,13 @@ def _residual_norms(residual: torch.Tensor, f_value: torch.Tensor) -> tuple[floa
     Returns:
         tuple: ``||residual||`` and ``||residual|| / ||f_value||``.
     """
-    abs_res = residual.norm().item()
-    return abs_res, abs_res / (f_value.norm().item() + 1e-9)
+    # Half-precision scalar arithmetic rounds 1e-9 to zero, so an exact
+    # fixed point becomes 0 / 0 and never satisfies relative stopping. Compute
+    # low-precision norms in float32 and do the denominator arithmetic in Python.
+    norm_dtype = torch.float32 if residual.dtype in (torch.float16, torch.bfloat16) else None
+    abs_res = residual.norm(dtype=norm_dtype).item()
+    f_norm = f_value.norm(dtype=norm_dtype).item()
+    return abs_res, abs_res / (f_norm + 1e-9)
 
 
 def _anderson_solver(
@@ -128,11 +133,29 @@ def _anderson_solver(
     bsz, m = z0.shape[0], max(config.anderson_m, 2)
     x_hist = torch.zeros(bsz, m, z0[0].numel(), dtype=z0.dtype, device=z0.device)
     f_hist = torch.zeros_like(x_hist)
-    # Two plain fixed-point steps seed the history.
+    # Two plain fixed-point steps seed the history, and both count toward the
+    # configured iteration limit and convergence check.
     x_hist[:, 0] = z0.reshape(bsz, -1)
     f_hist[:, 0] = func(z0).reshape(bsz, -1)
+
+    best_z, best_res, nstep = z0, float("inf"), 0
+
+    def track(index: int, iteration: int) -> bool:
+        nonlocal best_z, best_res, nstep
+        abs_res, rel_res = _residual_norms(f_hist[:, index] - x_hist[:, index], f_hist[:, index])
+        tracked = rel_res if config.stop_mode == "rel" else abs_res
+        nstep = iteration
+        if tracked < best_res:
+            best_res, best_z = tracked, x_hist[:, index].reshape_as(z0).clone()
+        return tracked < eps
+
+    if track(0, 1) or threshold <= 1:
+        return best_z, {"nstep": nstep, "residual": best_res}
+
     x_hist[:, 1] = f_hist[:, 0]
     f_hist[:, 1] = func(f_hist[:, 0].reshape_as(z0)).reshape(bsz, -1)
+    if track(1, 2) or threshold <= 2:
+        return best_z, {"nstep": nstep, "residual": best_res}
 
     # Bordered system whose solution gives mixing weights summing to one.
     h_mat = torch.zeros(bsz, m + 1, m + 1, dtype=z0.dtype, device=z0.device)
@@ -140,8 +163,7 @@ def _anderson_solver(
     rhs = torch.zeros(bsz, m + 1, 1, dtype=z0.dtype, device=z0.device)
     rhs[:, 0] = 1
 
-    best_z, best_res, nstep = z0, float("inf"), 0
-    for k in range(2, max(threshold, 3)):
+    for k in range(2, threshold):
         n = min(k, m)
         # alpha = argmin ||sum_i alpha_i (f(x_i) - x_i)||^2  s.t.  sum_i alpha_i = 1.
         g_mat = f_hist[:, :n] - x_hist[:, :n]
@@ -152,13 +174,8 @@ def _anderson_solver(
         x_hist[:, k % m] = (alpha[:, None] @ f_hist[:, :n])[:, 0]
         f_hist[:, k % m] = func(x_hist[:, k % m].reshape_as(z0)).reshape(bsz, -1)
 
-        nstep = k - 1
-        abs_res, rel_res = _residual_norms(f_hist[:, k % m] - x_hist[:, k % m], f_hist[:, k % m])
-        tracked = rel_res if config.stop_mode == "rel" else abs_res
         # Iterations are not monotone, so the best iterate seen is returned.
-        if tracked < best_res:
-            best_res, best_z = tracked, x_hist[:, k % m].reshape_as(z0).clone()
-        if tracked < eps:
+        if track(k % m, k + 1):
             break
     return best_z, {"nstep": nstep, "residual": best_res}
 
