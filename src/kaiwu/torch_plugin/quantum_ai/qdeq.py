@@ -213,7 +213,7 @@ def _ising_fixed_point_solver(
         g_mat = torch.stack([(func(zs) - zs - residual).reshape(-1) for zs in shifted])
         g_mat = (g_mat / config.fd_eps).double()
         start = time.perf_counter()
-        coeff = _sample_coefficients(g_mat, residual.reshape(-1).double(), abs_res, sampler, config)
+        coeff = _sample_coefficients(g_mat, residual.reshape(-1).double(), sampler, config)
         sampler_time += time.perf_counter() - start
         if coeff is None:
             break
@@ -257,7 +257,7 @@ def _search_directions(residual, history_r, history_dz, history_dr, num_basis) -
     return torch.stack([v / (v.norm() + 1e-9) for v in directions])
 
 
-def _sample_coefficients(g_mat, residual, residual_norm, sampler, config):
+def _sample_coefficients(g_mat, residual, sampler, config):
     """Chooses the step coefficients ``a`` minimising ``||r + G^T a||^2 / 2`` with the sampler.
 
     The objective is the linearised residual after the step ``z <- z + V^T a``:
@@ -296,13 +296,31 @@ def _sample_coefficients(g_mat, residual, residual_norm, sampler, config):
             Ising matrix size.
     """
     # ||r + G^T a||^2 / 2 = a^T H a / 2 + g^T a + const with H = G G^T, g = G r.
-    hess = (g_mat @ g_mat.T).cpu().numpy()
-    grad = (g_mat @ residual).cpu().numpy()
+    # Work in units of the largest input entry. Building G G^T and G r at
+    # their original magnitude can overflow even when every input is finite.
+    # Dividing both inputs by the same positive scale divides the exact
+    # quadratic objective by input_scale**2, preserving its minimizer. Keep
+    # the coefficient grid and returned coefficients in these normalized
+    # coordinates as well, so a common rescaling of G and r cannot move it.
+    if not (torch.isfinite(g_mat).all() and torch.isfinite(residual).all()):
+        return None
+    input_scale = max(g_mat.abs().max().item(), residual.abs().max().item())
+    if input_scale == 0:
+        return np.zeros(config.num_basis, dtype=np.float64)
+    g_scaled = g_mat / input_scale
+    residual_scaled = residual / input_scale
+    residual_norm_scaled = residual_scaled.norm().item()
+    if residual_norm_scaled == 0:
+        return np.zeros(config.num_basis, dtype=np.float64)
+
+    hess = (g_scaled @ g_scaled.T).cpu().numpy()
+    grad = (g_scaled @ residual_scaled).cpu().numpy()
     if not (np.all(np.isfinite(hess)) and np.all(np.isfinite(grad))):
         return None
 
     # a = offset + enc @ x with x binary, spanning [-R, R] * scale in 2**bits levels.
-    scale = config.coeff_range * residual_norm / math.sqrt(config.num_basis)
+    # The normalized residual gives a scale invariant search range.
+    scale = config.coeff_range * residual_norm_scaled / math.sqrt(config.num_basis)
     offset = np.full(config.num_basis, -scale)
     weights = 2.0 * scale / (2**config.coeff_bits - 1) * 2.0 ** np.arange(config.coeff_bits)
     enc = np.kron(np.eye(config.num_basis), weights)
@@ -310,9 +328,22 @@ def _sample_coefficients(g_mat, residual, residual_norm, sampler, config):
     # min_a a^T H a / 2 + g^T a  ==  min_x x^T Q x  with
     # Q = E^T H E / 2 + diag(E^T (H offset + g)), since x_i^2 = x_i for binary x.
     qubo_mat = enc.T @ hess @ enc / 2 + np.diag(enc.T @ (hess @ offset + grad))
+    if not np.all(np.isfinite(qubo_mat)):
+        return None
+    # A positive rescaling preserves the binary minimiser and prevents both
+    # tiny residuals and conversion helpers with finite precision from
+    # collapsing the QUBO's scale.
+    qubo_scale = float(np.abs(qubo_mat).max())
+    if qubo_scale > 0:
+        qubo_mat /= qubo_scale
     # Minimising x^T Q x is maximising s^T J s, which is what Kaiwu optimizers do.
     ising_mat, _ = qubo_matrix_to_ising_matrix(qubo_mat)
-    ising_mat = ising_mat / max(float(np.abs(ising_mat).max()), 1e-12)
+    ising_mat = np.asarray(ising_mat, dtype=np.float64)
+    if not np.all(np.isfinite(ising_mat)):
+        return None
+    ising_scale = float(np.abs(ising_mat).max())
+    if ising_scale > 0:
+        ising_mat = ising_mat / ising_scale
 
     with kpp_caller_context():
         solution = sampler.solve(ising_mat)
@@ -326,7 +357,8 @@ def _sample_coefficients(g_mat, residual, residual_norm, sampler, config):
     # to flipping every spin. Every returned row is decoded and the best kept.
     coeffs = offset + ((spins[:, :-1] * spins[:, -1:] + 1) / 2) @ enc.T
     objective = 0.5 * np.einsum("bi,ij,bj->b", coeffs, hess, coeffs) + coeffs @ grad
-    return coeffs[int(np.argmin(objective))]
+    coeff = coeffs[int(np.argmin(objective))]
+    return coeff if np.all(np.isfinite(coeff)) else None
 
 
 class QDEQ(nn.Module):
